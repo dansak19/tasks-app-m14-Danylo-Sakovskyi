@@ -1,0 +1,106 @@
+name: Scheduling and autoscaling
+on:
+  push:
+    branches: [scaling]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scheduling and autoscaling
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          export KUBECONFIG="$RUNNER_TEMP/uek-config"
+          export DOCKER_CONFIG="$RUNNER_TEMP/uek-docker"
+          mkdir -p "$DOCKER_CONFIG"
+          test ! -e "$KUBECONFIG"
+          name="uek-$GITHUB_RUN_ID"
+          trap 'kind delete cluster --name "$name"' EXIT
+          curl -fsSL --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o "$RUNNER_TEMP/kind"
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  $RUNNER_TEMP/kind" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/kind"
+          export PATH="$RUNNER_TEMP:$PATH"
+          kind create cluster --name "$name" --config kubernetes/kind-config.yaml --wait 4m
+          test "$(kubectl config current-context)" = "kind-$name"
+          kubectl get nodes
+          for svc in tasks-api title-normalizer; do
+            docker build -q -t "$svc:local" "services/$svc"
+            docker image save --platform linux/amd64 -o "$RUNNER_TEMP/$svc.tar" "$svc:local"
+            kind load image-archive --name "$name" "$RUNNER_TEMP/$svc.tar"
+          done
+          token=$(openssl rand -hex 18)
+          echo "::add-mask::$token"
+          kubectl create secret generic tasks-api-token --from-literal=API_TOKEN="$token"
+          ready() {
+            kubectl rollout status deployment/tasks-api --timeout=150s
+            kubectl rollout status deployment/title-normalizer --timeout=150s
+            kubectl get pods -o wide
+          }
+          kubectl apply -f kubernetes/tasks-api-configmap.yaml
+          for file in kubernetes/*-deployment.yaml kubernetes/*-service.yaml; do kubectl apply -f "$file"; done
+          ready
+          kubectl port-forward service/tasks-api 8080:5000 > "$RUNNER_TEMP/port" 2>&1 &
+          pf=$!
+          curl -fsS --retry 8 --retry-connrefused http://localhost:8080/health
+          post() { curl -sS -w '%{http_code}' -o "$RUNNER_TEMP/response" -H 'Content-Type: application/json' -d '{"title":"  buy   milk "}' "$@" http://localhost:8080/tasks; }
+          anon=$(post)
+          auth=$(post -H "Authorization: Bearer $token")
+          echo "No credentials: $anon, authorized: $auth"
+          test "$anon/$auth" = 401/201
+          cat "$RUNNER_TEMP/response"
+          kill "$pf"
+          kubectl get nodes -o custom-columns=NODE:.metadata.name,ALLOCATABLE:.status.allocatable.cpu
+          kubectl set resources deployment/tasks-api --requests=cpu=100 --limits=cpu=100
+          sleep 9
+          kubectl get pods -l app=tasks-api -o wide
+          pending=$(kubectl get pod -l app=tasks-api --field-selector=status.phase=Pending -o jsonpath='{.items[0].metadata.name}')
+          kubectl describe pod "$pending" | tail -10 | tee "$RUNNER_TEMP/schedule"
+          grep 'Insufficient cpu' "$RUNNER_TEMP/schedule"
+          kubectl apply -f kubernetes/tasks-api-deployment.yaml
+          # Fields edited outside apply may need an explicit restore.
+          kubectl set resources deployment/tasks-api --requests=cpu=50m --limits=cpu=200m
+          ready
+          kubectl scale deployment title-normalizer --replicas=6
+          ready
+          kubectl get pods -l app=title-normalizer -o wide
+          kubectl get pods -l app=title-normalizer -o json | jq -e '[.items[]|select(.status.containerStatuses[0].ready)]|length==6'
+          kubectl scale deployment title-normalizer --replicas=3
+          ready
+          kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+          kubectl patch deployment metrics-server -n kube-system --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+          kubectl rollout status deployment/metrics-server -n kube-system --timeout=150s
+          kubectl top nodes
+          kubectl apply -f kubernetes/tasks-api-hpa.yaml
+          kubectl get hpa
+          kubectl run load --image=tasks-api:local --image-pull-policy=Never --restart=Never --command -- python -c '
+          import threading, time, urllib.request as u
+          def work():
+              end=time.monotonic()+180
+              while time.monotonic()<end:
+                  u.urlopen("http://tasks-api:5000/tasks",timeout=3).read()
+                  time.sleep(0.01)
+          for _ in range(4): threading.Thread(target=work).start()'
+          for i in {1..15}; do
+            sleep 10
+            kubectl get hpa
+            replicas=$(kubectl get deployment tasks-api -o jsonpath='{.spec.replicas}')
+            if (( replicas > 3 )); then break; fi
+          done
+          kubectl get pods -o wide
+          kubectl delete pod load --grace-period=1
+          test "$replicas" -gt 3
+          for i in {1..18}; do
+            sleep 10
+            kubectl get hpa
+            replicas=$(kubectl get deployment tasks-api -o jsonpath='{.spec.replicas}')
+            if (( replicas == 3 )); then break; fi
+          done
+          test "$replicas" -eq 3
+          ready

@@ -2,6 +2,8 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: tasks-api
+  labels:
+    app.kubernetes.io/part-of: tasks-app
 spec:
   replicas: 3
   selector:

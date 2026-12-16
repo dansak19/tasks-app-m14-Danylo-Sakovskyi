@@ -2,6 +2,8 @@ apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
   name: tasks-api
+  labels:
+    app.kubernetes.io/part-of: tasks-app
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
